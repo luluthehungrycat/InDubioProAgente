@@ -131,11 +131,16 @@ class EventStore:
             raise JournalAppendError("Event does not survive the journal encoding")
         with self._write_transaction():
             self._create_chain_tables()
-            head = self.connection.execute(
+            heads = self.connection.execute(
                 "SELECT integrity, head_sequence, head_digest FROM journal_heads "
                 "WHERE simulation_id = ?",
                 (simulation_id,),
-            ).fetchone()
+            ).fetchall()
+            if len(heads) > 1:
+                raise JournalAppendError(
+                    "Chained journal has more than one head; refusing to extend it"
+                )
+            head = heads[0] if heads else None
             last_event = self.connection.execute(
                 "SELECT MAX(sequence) FROM events WHERE simulation_id = ?", (simulation_id,)
             ).fetchone()[0]
@@ -199,9 +204,14 @@ class EventStore:
     def is_chained(self, simulation_id: str) -> bool:
         """Whether any chain row (head or link) exists for ``simulation_id`` (read-only).
 
-        ``False`` for legacy, unchained, unknown and fully stripped journals alike.
+        ``False`` for legacy, unchained, unknown and fully stripped journals alike. A
+        point-in-time answer: to classify *and* read consistently, use
+        ``load_for_restore``.
         """
-        return self._has_chain_rows(simulation_id)
+        try:
+            return self._has_chain_rows(simulation_id)
+        except sqlite3.DatabaseError:
+            raise JournalIntegrityError("Chain tables are malformed") from None
 
     def load_verified(
         self,
@@ -214,100 +224,38 @@ class EventStore:
 
         Raises ``UnchainedJournalError`` if the journal has no chain and
         ``JournalIntegrityError`` for any missing, malformed or mismatched row, chain
-        field, head or checkpoint. With ``checkpoint`` the journal must contain it (same
-        digest at that sequence); with ``exact_head`` its head must equal it.
+        field, head, chain table or checkpoint. With ``checkpoint`` the journal must
+        contain it (same digest at that sequence); with ``exact_head`` its head must
+        equal it.
         """
-        genesis = genesis_digest(simulation_id)
-        if checkpoint is not None:
-            if type(checkpoint) is not JournalCheckpoint:
-                raise TypeError("checkpoint must be a JournalCheckpoint")
-            checkpoint = JournalCheckpoint.model_validate(checkpoint.model_dump())
-            if checkpoint.simulation_id != simulation_id:
-                raise JournalIntegrityError("Checkpoint belongs to a different journal")
-        elif exact_head:
-            raise ValueError("exact_head requires a checkpoint")
-        with self._read_snapshot():
-            if not self._has_chain_rows(simulation_id):
+        genesis_digest(simulation_id)  # validates the journal identity
+        checkpoint = _checked_checkpoint(simulation_id, checkpoint, exact_head)
+        chained, heads, links, rows = self._read_journal(simulation_id)
+        if not chained:
+            raise UnchainedJournalError("Journal has no integrity chain")
+        return _verify(simulation_id, heads, links, rows, checkpoint, exact_head)
+
+    def load_for_restore(
+        self,
+        simulation_id: str,
+        checkpoint: JournalCheckpoint | None = None,
+        *,
+        exact_head: bool = False,
+    ) -> VerifiedJournal | list[tuple[int, TrialEvent]]:
+        """Classify and read a journal from **one** read snapshot (read-only).
+
+        A chained journal, or any journal when ``checkpoint`` is given, is verified as in
+        ``load_verified`` and returned as a ``VerifiedJournal``; an unchained one is
+        returned unverified as ``load_keyed`` would. Doing both in one snapshot means a
+        journal another connection chains concurrently is never read unverified.
+        """
+        checkpoint = _checked_checkpoint(simulation_id, checkpoint, exact_head)
+        chained, heads, links, rows = self._read_journal(simulation_id)
+        if chained or checkpoint is not None:
+            if not chained:
                 raise UnchainedJournalError("Journal has no integrity chain")
-            if self._chain_tables() != _CHAIN_TABLES:
-                raise JournalIntegrityError("Chained journal is missing a chain table")
-            head = self.connection.execute(
-                "SELECT integrity, head_sequence, head_digest FROM journal_heads "
-                "WHERE simulation_id = ?",
-                (simulation_id,),
-            ).fetchone()
-            links = self.connection.execute(
-                "SELECT sequence, prev_digest, entry_digest FROM event_links "
-                "WHERE simulation_id = ? ORDER BY sequence",
-                (simulation_id,),
-            ).fetchall()
-            rows = self.connection.execute(
-                "SELECT sequence, payload FROM events WHERE simulation_id = ? ORDER BY sequence",
-                (simulation_id,),
-            ).fetchall()
-        if head is None:
-            raise JournalIntegrityError("Chained journal head is missing")
-        integrity, head_sequence, head_digest = head
-        if integrity != JOURNAL_INTEGRITY:
-            raise JournalIntegrityError("Journal head has an unsupported integrity version")
-        if type(head_sequence) is not int or head_sequence < 1 or not is_hex_digest(head_digest):
-            raise JournalIntegrityError("Journal head is malformed")
-        expected_keys = list(range(1, head_sequence + 1))
-        if [row[0] for row in rows] != expected_keys:
-            raise JournalIntegrityError(
-                "Event rows are not exactly the sequences 1..head (missing, extra or "
-                "non-integer rows)"
-            )
-        if [link[0] for link in links] != expected_keys:
-            raise JournalIntegrityError("Chain links are not exactly the sequences 1..head")
-        events: list[TrialEvent] = []
-        prev = genesis
-        for (sequence, payload), (_, stored_prev, stored_entry) in zip(rows, links, strict=True):
-            if not is_hex_digest(stored_prev) or not is_hex_digest(stored_entry):
-                raise JournalIntegrityError(f"Chain link {sequence} is malformed")
-            if stored_prev != prev:
-                raise JournalIntegrityError(f"Chain link {sequence} does not follow its parent")
-            if not isinstance(payload, str):
-                raise JournalIntegrityError(f"Event {sequence} payload is not text")
-            try:
-                event = TrialEvent.model_validate_json(payload)
-                canonical = canonical_event_bytes(event)
-            except (ValidationError, ValueError, TypeError) as error:
-                raise JournalIntegrityError(f"Event {sequence} payload is malformed") from error
-            if canonical != payload.encode("utf-8"):
-                raise JournalIntegrityError(f"Event {sequence} payload is not canonical")
-            if event.sequence != sequence:
-                raise JournalIntegrityError(
-                    f"Event row {sequence} holds payload sequence {event.sequence}"
-                )
-            entry = link_digest(simulation_id, sequence, prev, canonical)
-            if entry != stored_entry:
-                raise JournalIntegrityError(f"Chain link {sequence} digest does not match")
-            events.append(event)
-            prev = entry
-        if prev != head_digest:
-            raise JournalIntegrityError("Journal head digest does not match the chain")
-        stored_head = JournalCheckpoint(
-            simulation_id=simulation_id, sequence=head_sequence, digest=head_digest
-        )
-        if checkpoint is not None:
-            if checkpoint.sequence > head_sequence:
-                raise JournalIntegrityError(
-                    f"Journal ends at {head_sequence}, before trusted checkpoint "
-                    f"{checkpoint.sequence} (truncated or rolled back)"
-                )
-            if links[checkpoint.sequence - 1][2] != checkpoint.digest:
-                raise JournalIntegrityError(
-                    f"Journal digest at sequence {checkpoint.sequence} differs from the "
-                    "trusted checkpoint (rewritten or replaced)"
-                )
-            if exact_head and checkpoint.sequence != head_sequence:
-                raise JournalIntegrityError(
-                    f"Journal head {head_sequence} is not the trusted head {checkpoint.sequence}"
-                )
-        return VerifiedJournal(
-            simulation_id=simulation_id, events=tuple(events), head=stored_head
-        )
+            return _verify(simulation_id, heads, links, rows, checkpoint, exact_head)
+        return [(row[0], TrialEvent.model_validate_json(row[1])) for row in rows]
 
     def close(self) -> None:
         self.connection.close()
@@ -323,10 +271,12 @@ class EventStore:
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             yield
+            # Inside the handler: a failed COMMIT (e.g. SQLITE_BUSY while a reader holds
+            # its lock) must not leave the writes pending for a later commit.
+            self.connection.commit()
         except BaseException:
             self.connection.rollback()
             raise
-        self.connection.commit()
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[None]:
@@ -339,6 +289,33 @@ class EventStore:
             yield
         finally:
             self.connection.rollback()  # read-only: nothing to keep
+
+    def _read_journal(self, simulation_id: str) -> tuple[bool, list, list, list]:
+        """``(chained, heads, links, rows)`` from one read snapshot."""
+        with self._read_snapshot():
+            try:
+                chained = self._has_chain_rows(simulation_id)
+                if chained and self._chain_tables() != _CHAIN_TABLES:
+                    raise JournalIntegrityError("Chained journal is missing a chain table")
+                heads = links = []
+                if chained:
+                    heads = self.connection.execute(
+                        "SELECT integrity, head_sequence, head_digest FROM journal_heads "
+                        "WHERE simulation_id = ?",
+                        (simulation_id,),
+                    ).fetchall()
+                    links = self.connection.execute(
+                        "SELECT sequence, prev_digest, entry_digest FROM event_links "
+                        "WHERE simulation_id = ? ORDER BY sequence",
+                        (simulation_id,),
+                    ).fetchall()
+            except sqlite3.DatabaseError:
+                raise JournalIntegrityError("Chain tables are malformed") from None
+            rows = self.connection.execute(
+                "SELECT sequence, payload FROM events WHERE simulation_id = ? ORDER BY sequence",
+                (simulation_id,),
+            ).fetchall()
+        return chained, heads, links, rows
 
     def _chain_tables(self) -> frozenset[str]:
         return frozenset(
@@ -376,6 +353,107 @@ class EventStore:
                 PRIMARY KEY(simulation_id, sequence)
             )"""
         )
+
+
+def _checked_checkpoint(
+    simulation_id: str, checkpoint: JournalCheckpoint | None, exact_head: bool
+) -> JournalCheckpoint | None:
+    if checkpoint is None:
+        if exact_head:
+            raise ValueError("exact_head requires a checkpoint")
+        return None
+    if type(checkpoint) is not JournalCheckpoint:
+        raise TypeError("checkpoint must be a JournalCheckpoint")
+    checkpoint = JournalCheckpoint.model_validate(checkpoint.model_dump())
+    if checkpoint.simulation_id != simulation_id:
+        raise JournalIntegrityError("Checkpoint belongs to a different journal")
+    return checkpoint
+
+
+def _verify(
+    simulation_id: str,
+    heads: list,
+    links: list,
+    rows: list,
+    checkpoint: JournalCheckpoint | None,
+    exact_head: bool,
+) -> VerifiedJournal:
+    """Verify rows read by ``EventStore._read_journal``. Error messages and their
+    tracebacks carry sequence numbers only, never payload content."""
+    genesis = genesis_digest(simulation_id)
+    if len(heads) != 1:
+        raise JournalIntegrityError(
+            "Chained journal head is missing" if not heads
+            else "Chained journal has more than one head"
+        )
+    integrity, head_sequence, head_digest = heads[0]
+    if integrity != JOURNAL_INTEGRITY:
+        raise JournalIntegrityError("Journal head has an unsupported integrity version")
+    if type(head_sequence) is not int or head_sequence < 1 or not is_hex_digest(head_digest):
+        raise JournalIntegrityError("Journal head is malformed")
+    # Counts first: the stored head is untrusted and must not size any allocation.
+    if len(rows) != head_sequence:
+        raise JournalIntegrityError(
+            "Event rows are not exactly the sequences 1..head (missing, extra or "
+            "non-integer rows)"
+        )
+    if len(links) != head_sequence:
+        raise JournalIntegrityError("Chain links are not exactly the sequences 1..head")
+    for expected, (row, link) in enumerate(zip(rows, links, strict=True), start=1):
+        if type(row[0]) is not int or row[0] != expected:
+            raise JournalIntegrityError(
+                "Event rows are not exactly the sequences 1..head (missing, extra or "
+                "non-integer rows)"
+            )
+        if type(link[0]) is not int or link[0] != expected:
+            raise JournalIntegrityError("Chain links are not exactly the sequences 1..head")
+    events: list[TrialEvent] = []
+    prev = genesis
+    for (sequence, payload), (_, stored_prev, stored_entry) in zip(rows, links, strict=True):
+        if not is_hex_digest(stored_prev) or not is_hex_digest(stored_entry):
+            raise JournalIntegrityError(f"Chain link {sequence} is malformed")
+        if stored_prev != prev:
+            raise JournalIntegrityError(f"Chain link {sequence} does not follow its parent")
+        if not isinstance(payload, str):
+            raise JournalIntegrityError(f"Event {sequence} payload is not text")
+        try:
+            event = TrialEvent.model_validate_json(payload)
+            canonical = canonical_event_bytes(event)
+        except (ValidationError, ValueError, TypeError):
+            # ``from None``: the validation error would echo the rejected payload.
+            raise JournalIntegrityError(f"Event {sequence} payload is malformed") from None
+        if canonical != payload.encode("utf-8"):
+            raise JournalIntegrityError(f"Event {sequence} payload is not canonical")
+        if event.sequence != sequence:
+            raise JournalIntegrityError(
+                f"Event row {sequence} holds payload sequence {event.sequence}"
+            )
+        entry = link_digest(simulation_id, sequence, prev, canonical)
+        if entry != stored_entry:
+            raise JournalIntegrityError(f"Chain link {sequence} digest does not match")
+        events.append(event)
+        prev = entry
+    if prev != head_digest:
+        raise JournalIntegrityError("Journal head digest does not match the chain")
+    stored_head = JournalCheckpoint(
+        simulation_id=simulation_id, sequence=head_sequence, digest=head_digest
+    )
+    if checkpoint is not None:
+        if checkpoint.sequence > head_sequence:
+            raise JournalIntegrityError(
+                f"Journal ends at {head_sequence}, before trusted checkpoint "
+                f"{checkpoint.sequence} (truncated or rolled back)"
+            )
+        if links[checkpoint.sequence - 1][2] != checkpoint.digest:
+            raise JournalIntegrityError(
+                f"Journal digest at sequence {checkpoint.sequence} differs from the "
+                "trusted checkpoint (rewritten or replaced)"
+            )
+        if exact_head and checkpoint.sequence != head_sequence:
+            raise JournalIntegrityError(
+                f"Journal head {head_sequence} is not the trusted head {checkpoint.sequence}"
+            )
+    return VerifiedJournal(simulation_id=simulation_id, events=tuple(events), head=stored_head)
 
 
 __all__ = ["EventStore", "VerifiedJournal"]

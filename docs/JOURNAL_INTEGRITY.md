@@ -35,6 +35,7 @@ trusted = store.append_chained("demo-1", next_event)  # continue the same chain
 - `load_verified(simulation_id, checkpoint=None, *, exact_head=False) -> VerifiedJournal`: reads all three tables in one read transaction, never writes, and raises `JournalIntegrityError` (or `UnchainedJournalError`) for any missing, extra, reordered, malformed or mismatched event row, link, head or checkpoint. Error messages carry sequence numbers, never payload content.
 - `checkpoint` is a **prefix** commitment: the journal must contain that `(sequence, digest)`; it may have grown since. `exact_head=True` requires the head to equal it.
 - `restore_from_store(..., checkpoint=None, exact_head=False)` verifies whenever the journal has any chain row or a checkpoint is passed; failure is `IntegrityRestoreError` (a `RestoreError`) and no engine. With a checkpoint, an unchained or stripped journal fails too.
+- `load_for_restore(...)` classifies and reads in one snapshot (verified `VerifiedJournal` if chained or a checkpoint is given, else unverified keyed rows); `restore_from_store` uses it, so a journal chained concurrently is never replayed unverified.
 - `load`/`load_keyed` still read chained journals, **unverified**.
 
 Storage: the existing `events` table (chained payloads are the canonical bytes below), plus `event_links(simulation_id, sequence, prev_digest, entry_digest)` and `journal_heads(simulation_id, integrity, head_sequence, head_digest)`. The two new tables are created lazily inside the first chained append's transaction, so opening, loading, verifying or restoring an existing database never changes its schema.
@@ -56,7 +57,7 @@ Digests are hashed as raw 32 bytes and stored as 64 lowercase hex characters.
 **Test vectors** (pinned in `tests/test_journal_integrity.py`): a direct engine with actor `d` (defendant) proposes `Speak("Straße café café 😀")` (second "café" in NFD) and then a `MovePhase(evidence)` that is rejected (`AUTH_PHASE`), in strict mode, journal `vector-journal`:
 
 ```text
-canonical_1 = {"accepted":true,"actor_id":"d","findings":[],"metadata":{"mode":"strict","ruleset":"de-criminal-demo-unvalidated","ruleset_validation":"unvalidated_demonstrator","ruleset_version":"0.2.0-demo"},"phase_after":"opening","phase_before":"opening","proposal":{"action":{"kind":"speak","text":"Straße café café 😀"},"actor_id":"d"},"sequence":1}
+canonical_1 (exact ASCII bytes) = {"accepted":true,"actor_id":"d","findings":[],"metadata":{"mode":"strict","ruleset":"de-criminal-demo-unvalidated","ruleset_validation":"unvalidated_demonstrator","ruleset_version":"0.2.0-demo"},"phase_after":"opening","phase_before":"opening","proposal":{"action":{"kind":"speak","text":"Stra\u00dfe caf\u00e9 cafe\u0301 \ud83d\ude00"},"actor_id":"d"},"sequence":1}
 genesis     = e19a1f150375a88092bbfe46296b6a8b87c96ec7ca00c8a223889009df79428d
 entry_1     = 00acd5eb52707e84e5700adfc6379414c10c4858f734239a4fcd302bbe88be2d
 entry_2     = 45daf3c6f9fa35919fac5d15cb8009bcbfec216e8fd4fcead8fe2f17b9d07a2e

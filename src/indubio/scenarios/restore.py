@@ -48,7 +48,7 @@ ID as well, so an empty restore cannot tell "new" from "misspelled".
 
 **Chained journals** (``EventStore.append_chained``, contract
 ``indubio.persistence.integrity``): ``restore_from_store`` first verifies the hash chain
-with ``EventStore.load_verified`` whenever the journal has any chain row, or whenever a
+(``EventStore.load_for_restore``, one read snapshot) whenever the journal has any chain row, or whenever a
 trusted ``checkpoint`` is passed, and raises ``IntegrityRestoreError`` (no engine) for a
 missing, malformed or mismatched link, head or checkpoint. Only then do checks 1-7 run on
 the verified events. Unchained journals (legacy unstamped, and stamped provenance
@@ -73,7 +73,7 @@ from indubio.core.floor import FLOOR_SEMANTICS
 from indubio.core.models import Mode, TrialEvent
 from indubio.jurisdictions.registry import get_floor_ruleset, get_ruleset
 from indubio.persistence.integrity import JournalCheckpoint, JournalIntegrityError
-from indubio.persistence.sqlite import EventStore
+from indubio.persistence.sqlite import EventStore, VerifiedJournal
 from indubio.scenarios.manifest import ScenarioManifest, build_engine
 
 # Exactly the keys ``SimulationEngine.propose`` writes into ``TrialEvent.metadata``.
@@ -295,7 +295,8 @@ def restore_from_store(
     Also requires each row's stored ``sequence`` key to equal its payload's sequence.
     Unparseable payloads raise ``RestoreError``. The journal is only read.
 
-    A chained journal is verified first (``EventStore.load_verified``); so is any journal
+    The journal is classified and read in one snapshot (``EventStore.load_for_restore``).
+    A chained journal is verified first (as in ``EventStore.load_verified``); so is any journal
     when ``checkpoint`` (a trusted head obtained outside the database) is passed, which
     makes an unchained or stripped journal fail with ``IntegrityRestoreError``.
     ``exact_head`` additionally requires the journal head to equal the checkpoint.
@@ -304,20 +305,17 @@ def restore_from_store(
         raise TypeError("store must be an EventStore")
     if exact_head and checkpoint is None:
         raise ValueError("exact_head requires a checkpoint")
-    if checkpoint is not None or store.is_chained(simulation_id):
-        try:
-            verified = store.load_verified(simulation_id, checkpoint, exact_head=exact_head)
-        except JournalIntegrityError as error:
-            raise IntegrityRestoreError(
-                f"Journal failed integrity verification: {error}"
-            ) from error
-        return restore_engine(
-            manifest, verified.events, mode=mode, floor_rules=floor_rules
-        )
     try:
-        rows = store.load_keyed(simulation_id)
+        # One read snapshot classifies and reads the journal, so a journal chained
+        # concurrently by another connection is never replayed unverified.
+        loaded = store.load_for_restore(simulation_id, checkpoint, exact_head=exact_head)
+    except JournalIntegrityError as error:
+        raise IntegrityRestoreError(f"Journal failed integrity verification: {error}") from error
     except ValidationError as error:
         raise RestoreError("Journal payload is not a valid TrialEvent") from error
+    if isinstance(loaded, VerifiedJournal):
+        return restore_engine(manifest, loaded.events, mode=mode, floor_rules=floor_rules)
+    rows = loaded
     for key, event in rows:
         if key != event.sequence:
             raise RestoreError(

@@ -417,6 +417,18 @@ TAMPER = {
     "unknown integrity version": lambda s: raw(
         s, "UPDATE journal_heads SET integrity = 'indubio.journal-integrity/2'"),
     "missing head row": lambda s: raw(s, "DELETE FROM journal_heads"),
+    "huge head sequence": lambda s: raw(
+        s, "UPDATE journal_heads SET head_sequence = ?", 2**62),
+    "duplicate head rows": lambda s: (
+        raw(s, "CREATE TABLE heads_copy AS SELECT * FROM journal_heads"),
+        raw(s, "DROP TABLE journal_heads"),
+        raw(s, "ALTER TABLE heads_copy RENAME TO journal_heads"),  # no primary key
+        raw(s, "INSERT INTO journal_heads SELECT simulation_id, integrity, 1, "
+               "(SELECT entry_digest FROM event_links WHERE sequence = 1) FROM journal_heads")),
+    "head table missing column": lambda s: (
+        raw(s, "ALTER TABLE journal_heads DROP COLUMN integrity")),
+    "link table missing column": lambda s: (
+        raw(s, "ALTER TABLE event_links DROP COLUMN prev_digest")),
     "dropped head table": lambda s: raw(s, "DROP TABLE journal_heads"),
     "dropped link table": lambda s: raw(s, "DROP TABLE event_links"),
 }
@@ -805,4 +817,73 @@ def test_restored_engine_continues_with_new_proposals_into_the_chain(tmp_path):
         Proposal(actor_id="judge", action=MovePhase(destination=Phase.EVIDENCE))))
     assert head.sequence == 4
     assert list(store.load_verified("live", head, exact_head=True).events) == resumed.events
+    store.close()
+
+
+# --- review regressions ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("chained_append", [True, False])
+def test_failed_commit_leaves_nothing_pending(tmp_path, chained_append):
+    path = tmp_path / "busy.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store = EventStore(path)
+    if chained_append:
+        store.append_chained(SIM, events[0])
+    else:
+        store.append(SIM, events[0])
+    store.connection.execute("PRAGMA busy_timeout = 50")
+    reader = sqlite3.connect(str(path), timeout=0.05)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM events").fetchone()  # holds a SHARED lock
+    before = db_state(path)
+    append = store.append_chained if chained_append else store.append
+    with pytest.raises(sqlite3.OperationalError):
+        append(SIM, events[1])  # COMMIT cannot get the exclusive lock
+    assert not store.connection.in_transaction
+    reader.rollback()
+    reader.close()
+    store.connection.commit()  # a later commit must not persist the failed append
+    assert db_state(path) == before
+    append(SIM, events[1])
+    assert store.load(SIM) == events[:2]
+    store.close()
+
+
+def test_restore_classifies_and_reads_in_one_snapshot(tmp_path, monkeypatch):
+    events = run_scenario_demo(Mode.STRICT).events
+    chained_store, heads = chained(tmp_path / "c.sqlite", events)
+    plain = EventStore(tmp_path / "p.sqlite")
+    for event in events:
+        plain.append(SIM, event)
+
+    def separate_read(*_args, **_kwargs):
+        raise AssertionError("restore must not classify and read in separate snapshots")
+
+    monkeypatch.setattr(EventStore, "is_chained", separate_read)
+    monkeypatch.setattr(EventStore, "load_keyed", separate_read)
+    monkeypatch.setattr(EventStore, "load_verified", separate_read)
+    assert restore_from_store(chained_store, SIM, load_bundled_manifest()).events == events
+    assert restore_from_store(plain, SIM, load_bundled_manifest()).events == events
+    loaded = chained_store.load_for_restore(SIM, heads[-1], exact_head=True)
+    assert isinstance(loaded, VerifiedJournal) and loaded.head == heads[-1]
+    assert [key for key, _ in plain.load_for_restore(SIM)] == list(range(1, len(events) + 1))
+    with pytest.raises(UnchainedJournalError):
+        plain.load_for_restore(SIM, heads[-1])
+    chained_store.close()
+    plain.close()
+
+
+def test_integrity_tracebacks_do_not_echo_payloads(tmp_path):
+    import traceback
+
+    store, _ = chained(tmp_path / "j.sqlite", run_scenario_demo(Mode.STRICT).events)
+    raw(store, "UPDATE events SET payload = ? WHERE sequence = 2",
+        '{"actor_id":"PAYLOAD-MARKER","sequence":"two"}')
+    for call in (lambda: store.load_verified(SIM),
+                 lambda: restore_from_store(store, SIM, load_bundled_manifest())):
+        with pytest.raises((JournalIntegrityError, IntegrityRestoreError)) as caught:
+            call()
+        formatted = "".join(traceback.format_exception(caught.value))
+        assert "PAYLOAD-MARKER" not in formatted
     store.close()
