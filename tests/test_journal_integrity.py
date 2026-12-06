@@ -452,7 +452,7 @@ def test_tampering_fails_closed_without_engine_or_writes(tmp_path, tamper):
     # Payload contents never appear in the error message.
     assert "Synthetic" not in str(caught.value) and "{" not in str(caught.value)
     assert db_state(path) == before and store.connection.total_changes == changes
-    with pytest.raises((JournalAppendError, sqlite3.DatabaseError)):
+    with pytest.raises(JournalAppendError):  # never a raw sqlite3 error
         store.append_chained(SIM, run_interrupt_demo(Mode.REALISTIC).events[0])
     assert db_state(path) == before
     store.close()
@@ -887,3 +887,28 @@ def test_integrity_tracebacks_do_not_echo_payloads(tmp_path):
         formatted = "".join(traceback.format_exception(caught.value))
         assert "PAYLOAD-MARKER" not in formatted
     store.close()
+
+
+def test_undecodable_payloads_fail_typed_without_echo(tmp_path):
+    import traceback
+
+    events = run_scenario_demo(Mode.STRICT).events
+    plain = EventStore(tmp_path / "p.sqlite")
+    for event in events[:2]:
+        plain.append(SIM, event)
+    raw(plain, "UPDATE events SET payload = CAST(X'50415931ff' AS TEXT) WHERE sequence = 2")
+    trusted = JournalCheckpoint(simulation_id=SIM, sequence=1, digest="0" * 64)
+    with pytest.raises(UnchainedJournalError):
+        plain.load_verified(SIM)
+    with pytest.raises(IntegrityRestoreError):
+        restore_from_store(plain, SIM, load_bundled_manifest(), checkpoint=trusted)
+    chained_store, _ = chained(tmp_path / "c.sqlite", events[:2])
+    raw(chained_store,
+        "UPDATE events SET payload = CAST(X'50415931ff' AS TEXT) WHERE sequence = 2")
+    for call in (lambda: chained_store.load_verified(SIM),
+                 lambda: restore_from_store(chained_store, SIM, load_bundled_manifest())):
+        with pytest.raises((JournalIntegrityError, IntegrityRestoreError)) as caught:
+            call()
+        assert "PAY1" not in "".join(traceback.format_exception(caught.value))
+    plain.close()
+    chained_store.close()

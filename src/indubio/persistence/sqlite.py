@@ -131,11 +131,19 @@ class EventStore:
             raise JournalAppendError("Event does not survive the journal encoding")
         with self._write_transaction():
             self._create_chain_tables()
-            heads = self.connection.execute(
-                "SELECT integrity, head_sequence, head_digest FROM journal_heads "
-                "WHERE simulation_id = ?",
-                (simulation_id,),
-            ).fetchall()
+            try:
+                heads = self.connection.execute(
+                    "SELECT integrity, head_sequence, head_digest FROM journal_heads "
+                    "WHERE simulation_id = ?",
+                    (simulation_id,),
+                ).fetchall()
+                self.connection.execute(
+                    "SELECT sequence, prev_digest, entry_digest FROM event_links LIMIT 0"
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                raise JournalAppendError(
+                    "Chain tables are malformed; refusing to extend them"
+                ) from None
             if len(heads) > 1:
                 raise JournalAppendError(
                     "Chained journal has more than one head; refusing to extend it"
@@ -230,7 +238,7 @@ class EventStore:
         """
         genesis_digest(simulation_id)  # validates the journal identity
         checkpoint = _checked_checkpoint(simulation_id, checkpoint, exact_head)
-        chained, heads, links, rows = self._read_journal(simulation_id)
+        chained, heads, links, rows = self._read_journal(simulation_id, unchained_rows=False)
         if not chained:
             raise UnchainedJournalError("Journal has no integrity chain")
         return _verify(simulation_id, heads, links, rows, checkpoint, exact_head)
@@ -250,7 +258,9 @@ class EventStore:
         journal another connection chains concurrently is never read unverified.
         """
         checkpoint = _checked_checkpoint(simulation_id, checkpoint, exact_head)
-        chained, heads, links, rows = self._read_journal(simulation_id)
+        chained, heads, links, rows = self._read_journal(
+            simulation_id, unchained_rows=checkpoint is None
+        )
         if chained or checkpoint is not None:
             if not chained:
                 raise UnchainedJournalError("Journal has no integrity chain")
@@ -290,8 +300,15 @@ class EventStore:
         finally:
             self.connection.rollback()  # read-only: nothing to keep
 
-    def _read_journal(self, simulation_id: str) -> tuple[bool, list, list, list]:
-        """``(chained, heads, links, rows)`` from one read snapshot."""
+    def _read_journal(
+        self, simulation_id: str, *, unchained_rows: bool
+    ) -> tuple[bool, list, list, list]:
+        """``(chained, heads, links, rows)`` from one read snapshot.
+
+        Event rows of an unchained journal are read only if ``unchained_rows`` (and then
+        exactly as ``load_keyed`` reads them); a chained journal's rows always are, and
+        any SQLite error reading them is a ``JournalIntegrityError``.
+        """
         with self._read_snapshot():
             try:
                 chained = self._has_chain_rows(simulation_id)
@@ -311,10 +328,18 @@ class EventStore:
                     ).fetchall()
             except sqlite3.DatabaseError:
                 raise JournalIntegrityError("Chain tables are malformed") from None
-            rows = self.connection.execute(
-                "SELECT sequence, payload FROM events WHERE simulation_id = ? ORDER BY sequence",
-                (simulation_id,),
-            ).fetchall()
+            if not chained and not unchained_rows:
+                return False, [], [], []
+            query = (
+                "SELECT sequence, payload FROM events WHERE simulation_id = ? ORDER BY sequence"
+            )
+            if not chained:
+                return False, [], [], self.connection.execute(query, (simulation_id,)).fetchall()
+            try:
+                rows = self.connection.execute(query, (simulation_id,)).fetchall()
+            except sqlite3.DatabaseError:
+                # e.g. undecodable TEXT; the driver message may echo payload bytes.
+                raise JournalIntegrityError("Event rows are unreadable") from None
         return chained, heads, links, rows
 
     def _chain_tables(self) -> frozenset[str]:
