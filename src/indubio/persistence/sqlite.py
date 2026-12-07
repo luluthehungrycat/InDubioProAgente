@@ -280,14 +280,16 @@ class EventStore:
         """Chained-append transaction. Any SQLite error (lock timeout at ``BEGIN``, a
         failed statement, a failed ``COMMIT``) rolls everything back and surfaces as
         ``JournalAppendError`` naming only the SQLite error code, never driver text."""
-        if self.connection.in_transaction:
+        try:
+            busy = self.connection.in_transaction  # raises on a closed connection
+            if not busy:
+                self.connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error as error:
+            raise _write_failure(error) from None
+        if busy:
             raise JournalAppendError(
                 "EventStore connection has an open transaction; chained appends own theirs"
             )
-        try:
-            self.connection.execute("BEGIN IMMEDIATE")
-        except sqlite3.Error as error:
-            raise _write_failure(error) from None
         try:
             yield
             # Inside the handler: a failed COMMIT (e.g. SQLITE_BUSY while a reader holds
@@ -308,15 +310,24 @@ class EventStore:
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[None]:
-        """One consistent read view across tables; reuses a caller's open transaction."""
-        if self.connection.in_transaction:
+        """One consistent read view across tables; reuses a caller's open transaction.
+
+        A failure to open the snapshot (closed connection, lock, authorizer) is a
+        ``JournalIntegrityError`` naming only the SQLite error code: nothing was read.
+        """
+        try:
+            reuse = self.connection.in_transaction  # raises on a closed connection
+            if not reuse:
+                self.connection.execute("BEGIN")
+        except sqlite3.Error as error:
+            raise _read_failure(error) from None
+        if reuse:
             yield
             return
-        self.connection.execute("BEGIN")
         try:
             yield
         finally:
-            self.connection.rollback()  # read-only: nothing to keep
+            self._rollback()  # read-only: nothing to keep
 
     def _read_journal(
         self, simulation_id: str, *, unchained_rows: bool
@@ -398,9 +409,20 @@ class EventStore:
         )
 
 
+def _sqlite_code(error: sqlite3.Error) -> str:
+    return getattr(error, "sqlite_errorname", None) or type(error).__name__
+
+
 def _write_failure(error: sqlite3.Error) -> JournalAppendError:
-    code = getattr(error, "sqlite_errorname", None) or type(error).__name__
-    return JournalAppendError(f"Journal write failed ({code}); nothing was appended")
+    return JournalAppendError(
+        f"Journal write failed ({_sqlite_code(error)}); nothing was appended"
+    )
+
+
+def _read_failure(error: sqlite3.Error) -> JournalIntegrityError:
+    return JournalIntegrityError(
+        f"Journal could not be read ({_sqlite_code(error)}); nothing was verified"
+    )
 
 
 def _checked_checkpoint(

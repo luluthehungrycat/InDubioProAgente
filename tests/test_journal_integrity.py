@@ -981,3 +981,30 @@ def test_append_and_restore_errors_do_not_echo_event_values(tmp_path):
     assert "unsupported mode" in str(caught.value)
     assert "MODE-MARKER" not in "".join(traceback.format_exception(caught.value))
     store.close()
+
+
+def test_snapshot_setup_failures_are_typed(tmp_path):
+    events = run_scenario_demo(Mode.STRICT).events
+    store, heads = chained(tmp_path / "j.sqlite", events[:2])
+
+    def deny_transactions(action, *_):
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_TRANSACTION else sqlite3.SQLITE_OK
+
+    store.connection.set_authorizer(deny_transactions)
+    with pytest.raises(JournalIntegrityError, match="could not be read"):
+        store.load_verified(SIM)
+    for kwargs in ({}, {"checkpoint": heads[-1]}):
+        with pytest.raises(IntegrityRestoreError):
+            restore_from_store(store, SIM, load_bundled_manifest(), **kwargs)
+    with pytest.raises(JournalAppendError, match="nothing was appended"):
+        store.append_chained(SIM, events[2])
+    store.connection.set_authorizer(None)
+    assert list(store.load_verified(SIM).events) == events[:2]
+
+    store.close()
+    with pytest.raises(JournalIntegrityError):
+        store.load_verified(SIM)
+    with pytest.raises(IntegrityRestoreError):
+        restore_from_store(store, SIM, load_bundled_manifest())
+    with pytest.raises(JournalAppendError):
+        store.append_chained(SIM, events[2])
