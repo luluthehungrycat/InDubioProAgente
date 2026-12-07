@@ -613,10 +613,10 @@ def test_failure_inside_the_transaction_rolls_back_every_row(tmp_path):
                "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
     before = db_state(path)
     # Head advance fails after the event and link rows were inserted: all rolled back.
-    with pytest.raises(sqlite3.DatabaseError, match="synthetic failure"):
+    with pytest.raises(JournalAppendError, match="SQLITE_CONSTRAINT"):
         store.append_chained(SIM, events[4])
     # A new journal's head insert fails: its event and link rows are rolled back too.
-    with pytest.raises(sqlite3.DatabaseError, match="synthetic failure"):
+    with pytest.raises(JournalAppendError, match="SQLITE_CONSTRAINT"):
         store.append_chained("fresh", events[0])
     assert db_state(path) == before and not store.connection.in_transaction
     raw(store, "DROP TRIGGER fail_head")
@@ -838,7 +838,8 @@ def test_failed_commit_leaves_nothing_pending(tmp_path, chained_append):
     reader.execute("SELECT COUNT(*) FROM events").fetchone()  # holds a SHARED lock
     before = db_state(path)
     append = store.append_chained if chained_append else store.append
-    with pytest.raises(sqlite3.OperationalError):
+    # Chained appends are typed; the unchained legacy append keeps the raw driver error.
+    with pytest.raises(JournalAppendError if chained_append else sqlite3.OperationalError):
         append(SIM, events[1])  # COMMIT cannot get the exclusive lock
     assert not store.connection.in_transaction
     reader.rollback()
@@ -912,3 +913,71 @@ def test_undecodable_payloads_fail_typed_without_echo(tmp_path):
         assert "PAY1" not in "".join(traceback.format_exception(caught.value))
     plain.close()
     chained_store.close()
+
+
+@pytest.mark.parametrize("table,column", [
+    ("event_links", "simulation_id"), ("event_links", "entry_digest"),
+    ("journal_heads", "simulation_id"), ("journal_heads", "head_digest"),
+])
+def test_append_on_chain_table_missing_any_column_is_typed(tmp_path, table, column):
+    path = tmp_path / "j.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, _ = chained(path, events[:2])
+    raw(store, f"CREATE TABLE copy AS SELECT * FROM {table}")
+    raw(store, f"DROP TABLE {table}")
+    raw(store, f"ALTER TABLE copy DROP COLUMN {column}")
+    raw(store, f"ALTER TABLE copy RENAME TO {table}")
+    before = db_state(path)
+    for simulation_id, event in ((SIM, events[2]), ("fresh", events[0])):
+        with pytest.raises(JournalAppendError):  # never a raw sqlite3 error
+            store.append_chained(simulation_id, event)
+    assert db_state(path) == before and not store.connection.in_transaction
+    store.close()
+
+
+def test_append_lock_timeout_is_typed_and_writes_nothing(tmp_path):
+    path = tmp_path / "busy.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, _ = chained(path, events[:1])
+    store.connection.execute("PRAGMA busy_timeout = 50")
+    writer = sqlite3.connect(str(path), timeout=0.05)
+    writer.execute("BEGIN IMMEDIATE")  # holds the write lock: BEGIN IMMEDIATE times out
+    try:
+        with pytest.raises(JournalAppendError, match="SQLITE_BUSY"):
+            store.append_chained(SIM, events[1])
+        assert not store.connection.in_transaction
+    finally:
+        writer.rollback()
+        writer.close()
+    assert store.load(SIM) == events[:1]
+    assert store.append_chained(SIM, events[1]).sequence == 2
+    store.close()
+
+
+def test_append_and_restore_errors_do_not_echo_event_values(tmp_path):
+    import traceback
+
+    events = run_scenario_demo(Mode.STRICT).events
+    store = EventStore(tmp_path / "a.sqlite")
+    # Out-of-schema metadata value built without validation: refused, value not echoed.
+    bad = events[0].model_construct(
+        **{**dict(events[0]), "metadata": {"mode": ["VALUE-MARKER"]}})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no serializer warning carries the value either
+        with pytest.raises(JournalAppendError) as caught:
+            store.append_chained(SIM, bad)
+    assert "VALUE-MARKER" not in "".join(traceback.format_exception(caught.value))
+    store.close()
+
+    # A valid chain whose events record an unsupported mode: verified, then refused by
+    # restore without echoing the recorded value.
+    marked = [event.model_copy(update={"metadata": {**event.metadata, "mode": "MODE-MARKER"}})
+              for event in events]
+    store, heads = chained(tmp_path / "r.sqlite", marked)
+    assert list(store.load_verified(SIM, heads[-1], exact_head=True).events) == marked
+    with pytest.raises(RestoreError) as caught:
+        restore_from_store(store, SIM, load_bundled_manifest(),
+                           checkpoint=heads[-1], exact_head=True)
+    assert "unsupported mode" in str(caught.value)
+    assert "MODE-MARKER" not in "".join(traceback.format_exception(caught.value))
+    store.close()

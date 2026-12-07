@@ -7,7 +7,8 @@ Contract ``indubio.journal-integrity/1`` (pure functions; storage is
 Canonical event encoding (``indubio.event-canonical/1``): ``TrialEvent.model_dump(
 mode="json")`` serialized with ``json.dumps`` using sorted keys, ``(",", ":")``
 separators, ASCII-only escapes (non-ASCII as ``\\uXXXX``, astral characters as surrogate
-pairs) and NaN rejected, then UTF-8. Strings are encoded exactly as stored (no Unicode
+pairs) and NaN rejected, then UTF-8. Serialization is strict: a value outside the
+schema (e.g. from ``model_construct``) is refused, never encoded loosely. Strings are encoded exactly as stored (no Unicode
 normalization or trimming). Omitted-``None`` fields (``scenario``) stay omitted, so
 direct-engine events have no ``scenario`` key. A chained journal stores exactly these
 bytes (as text) as the row payload, and verification requires the stored payload to be
@@ -117,7 +118,9 @@ def canonical_event_bytes(event: TrialEvent) -> bytes:
     """``indubio.event-canonical/1`` bytes of a committed event (see module docstring)."""
     if type(event) is not TrialEvent:
         raise TypeError("canonical_event_bytes requires a TrialEvent")
-    document = event.model_dump(mode="json")
+    # ``warnings="error"``: an out-of-schema value (e.g. from ``model_construct``) is
+    # refused instead of being encoded loosely or echoed in a serializer warning.
+    document = event.model_dump(mode="json", warnings="error")
     return json.dumps(
         document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")

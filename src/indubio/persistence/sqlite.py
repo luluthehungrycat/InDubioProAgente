@@ -121,13 +121,15 @@ class EventStore:
         if type(event) is not TrialEvent:
             raise TypeError("append_chained requires a TrialEvent")
         genesis = genesis_digest(simulation_id)  # validates the journal identity
-        canonical = canonical_event_bytes(event)
-        payload = canonical.decode("ascii")
         try:
+            canonical = canonical_event_bytes(event)
+            payload = canonical.decode("ascii")
             reparsed = TrialEvent.model_validate_json(payload)
-        except ValidationError as error:
-            raise JournalAppendError("Event does not survive the journal encoding") from error
-        if reparsed != event or canonical_event_bytes(reparsed) != canonical:
+            survives = canonical_event_bytes(reparsed) == canonical and reparsed == event
+        except (ValidationError, ValueError, TypeError):
+            # ``from None``: a serialization or validation error would echo event values.
+            survives = False
+        if not survives:
             raise JournalAppendError("Event does not survive the journal encoding")
         with self._write_transaction():
             self._create_chain_tables()
@@ -138,7 +140,8 @@ class EventStore:
                     (simulation_id,),
                 ).fetchall()
                 self.connection.execute(
-                    "SELECT sequence, prev_digest, entry_digest FROM event_links LIMIT 0"
+                    "SELECT simulation_id, sequence, prev_digest, entry_digest "
+                    "FROM event_links LIMIT 0"
                 ).fetchall()
             except sqlite3.DatabaseError:
                 raise JournalAppendError(
@@ -274,19 +277,34 @@ class EventStore:
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
+        """Chained-append transaction. Any SQLite error (lock timeout at ``BEGIN``, a
+        failed statement, a failed ``COMMIT``) rolls everything back and surfaces as
+        ``JournalAppendError`` naming only the SQLite error code, never driver text."""
         if self.connection.in_transaction:
             raise JournalAppendError(
                 "EventStore connection has an open transaction; chained appends own theirs"
             )
-        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error as error:
+            raise _write_failure(error) from None
         try:
             yield
             # Inside the handler: a failed COMMIT (e.g. SQLITE_BUSY while a reader holds
             # its lock) must not leave the writes pending for a later commit.
             self.connection.commit()
+        except sqlite3.Error as error:
+            self._rollback()
+            raise _write_failure(error) from None
         except BaseException:
-            self.connection.rollback()
+            self._rollback()
             raise
+
+    def _rollback(self) -> None:
+        try:
+            self.connection.rollback()
+        except sqlite3.Error:  # pragma: no cover - the original failure is reported
+            pass
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[None]:
@@ -378,6 +396,11 @@ class EventStore:
                 PRIMARY KEY(simulation_id, sequence)
             )"""
         )
+
+
+def _write_failure(error: sqlite3.Error) -> JournalAppendError:
+    code = getattr(error, "sqlite_errorname", None) or type(error).__name__
+    return JournalAppendError(f"Journal write failed ({code}); nothing was appended")
 
 
 def _checked_checkpoint(

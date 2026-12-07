@@ -112,8 +112,8 @@ def _detached(events: Iterable[TrialEvent]) -> list[TrialEvent]:
             # The journal's own encoding: compare against what the journal would hold,
             # and never share objects with the caller.
             history.append(TrialEvent.model_validate_json(event.model_dump_json(warnings=False)))
-        except (ValueError, AttributeError) as error:
-            raise RestoreError(f"History item {index} is not a valid TrialEvent") from error
+        except (ValueError, AttributeError):
+            raise RestoreError(f"History item {index} is not a valid TrialEvent") from None
     return history
 
 
@@ -162,21 +162,23 @@ def _check_floor(history: list[TrialEvent]) -> tuple[bool, str | None]:
         floor_id = event.metadata["floor_rules"]
         if event.metadata["floor_semantics"] != FLOOR_SEMANTICS:
             raise RestoreError(
-                f"Event {event.sequence} records floor semantics "
-                f"{event.metadata['floor_semantics']!r}, not {FLOOR_SEMANTICS!r}"
+                f"Event {event.sequence} records floor semantics other than "
+                f"{FLOOR_SEMANTICS!r}"
             )
         try:
             pinned = get_floor_ruleset(floor_id).metadata
-        except ValueError as error:
-            raise RestoreError(f"Event {event.sequence}: {error}") from error
+        except ValueError:
+            raise RestoreError(
+                f"Event {event.sequence}: Unknown floor ruleset (not registered)"
+            ) from None
         for key, value in {
             "floor_rules_version": pinned.version,
             "floor_rules_validation": pinned.validation_status,
         }.items():
             if event.metadata[key] != value:
                 raise RestoreError(
-                    f"Event {event.sequence} records {key}={event.metadata[key]!r}, but the "
-                    f"registered floor ruleset has {value!r} (no migrations)"
+                    f"Event {event.sequence} records a {key} other than the registered "
+                    f"floor ruleset's {value!r} (no migrations)"
                 )
         recorded.add(floor_id)
     if len(recorded) > 1:
@@ -200,12 +202,12 @@ def _check_metadata(manifest: ScenarioManifest, history: list[TrialEvent]) -> Mo
         for key, value in expected.items():
             if event.metadata[key] != value:
                 raise RestoreError(
-                    f"Event {event.sequence} records {key}={event.metadata[key]!r}, but the "
-                    f"registered ruleset has {value!r} (no migrations)"
+                    f"Event {event.sequence} records a {key} other than the registered "
+                    f"ruleset's {value!r} (no migrations)"
                 )
         recorded = event.metadata["mode"]
         if recorded not in {member.value for member in Mode}:
-            raise RestoreError(f"Event {event.sequence} records unsupported mode {recorded!r}")
+            raise RestoreError(f"Event {event.sequence} records an unsupported mode")
         modes.add(recorded)
     if len(modes) > 1:
         raise RestoreError(
@@ -311,8 +313,9 @@ def restore_from_store(
         loaded = store.load_for_restore(simulation_id, checkpoint, exact_head=exact_head)
     except JournalIntegrityError as error:
         raise IntegrityRestoreError(f"Journal failed integrity verification: {error}") from error
-    except ValidationError as error:
-        raise RestoreError("Journal payload is not a valid TrialEvent") from error
+    except ValidationError:
+        # ``from None``: the validation error would echo the rejected payload.
+        raise RestoreError("Journal payload is not a valid TrialEvent") from None
     if isinstance(loaded, VerifiedJournal):
         return restore_engine(manifest, loaded.events, mode=mode, floor_rules=floor_rules)
     rows = loaded
