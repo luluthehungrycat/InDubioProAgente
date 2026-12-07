@@ -1086,3 +1086,46 @@ def test_silently_skipped_write_aborts_the_append(tmp_path, table, operation):
     raw(store, "DROP TRIGGER skip")
     assert store.load_verified(SIM, heads[-1], exact_head=True).head == heads[-1]
     store.close()
+
+
+@pytest.mark.parametrize("statement", ["BEGIN", "COMMIT"])
+def test_skipped_transaction_statement_aborts_the_append(tmp_path, statement):
+    path = tmp_path / "j.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, heads = chained(path, events[:1])
+    before = db_state(path)
+
+    def ignore(action, arg1, *_):
+        skipped = action == sqlite3.SQLITE_TRANSACTION and (arg1 or "").upper() == statement
+        return sqlite3.SQLITE_IGNORE if skipped else sqlite3.SQLITE_OK
+
+    store.connection.set_authorizer(ignore)
+    with pytest.raises(JournalAppendError, match="did not"):
+        store.append_chained(SIM, events[1])
+    assert db_state(path) == before
+    reopened = EventStore(path)
+    assert reopened.load_verified(SIM, heads[-1], exact_head=True).head == heads[-1]
+    reopened.close()
+    store.connection.close()
+
+
+@pytest.mark.parametrize("trigger", [
+    "AFTER INSERT ON events BEGIN DELETE FROM events WHERE rowid = NEW.rowid; END",
+    ("AFTER INSERT ON event_links BEGIN UPDATE event_links SET entry_digest = "
+     "'0000000000000000000000000000000000000000000000000000000000000000' "
+     "WHERE rowid = NEW.rowid; END"),
+    "AFTER UPDATE ON journal_heads BEGIN UPDATE journal_heads SET head_sequence = 1; END",
+])
+def test_trigger_undoing_the_append_aborts_it(tmp_path, trigger):
+    path = tmp_path / "j.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, _ = chained(path, events[:1])
+    raw(store, f"CREATE TRIGGER undo {trigger}")
+    before = db_state(path)
+    with pytest.raises(JournalAppendError, match="changed during the append"):
+        store.append_chained(SIM, events[1])
+    assert db_state(path) == before and not store.connection.in_transaction
+    raw(store, "DROP TRIGGER undo")
+    assert store.append_chained(SIM, events[1]).sequence == 2
+    assert list(store.load_verified(SIM).events) == events[:2]
+    store.close()

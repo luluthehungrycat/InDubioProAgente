@@ -212,6 +212,9 @@ class EventStore:
                     "WHERE simulation_id = ? AND head_sequence = ? AND head_digest = ?",
                     (expected, entry, simulation_id, head[1], head[2]),
                 )
+            # Read back before committing: a trigger may have undone or rewritten a row
+            # even though every statement reported one changed row.
+            self._confirm_append(simulation_id, expected, payload, prev, entry)
         return JournalCheckpoint(simulation_id=simulation_id, sequence=expected, digest=entry)
 
     def is_chained(self, simulation_id: str) -> bool:
@@ -293,16 +296,59 @@ class EventStore:
                 "EventStore connection has an open transaction; chained appends own theirs"
             )
         try:
+            # A BEGIN that SQLite skipped (e.g. an authorizer returning SQLITE_IGNORE)
+            # would let every write autocommit on its own: refuse before any write.
+            if not self.connection.in_transaction:
+                raise JournalAppendError("Journal transaction did not start; nothing was appended")
             yield
             # Inside the handler: a failed COMMIT (e.g. SQLITE_BUSY while a reader holds
             # its lock) must not leave the writes pending for a later commit.
             self.connection.commit()
+            if self.connection.in_transaction:  # COMMIT skipped: never return a checkpoint
+                raise JournalAppendError("Journal transaction did not commit; nothing was appended")
         except sqlite3.Error as error:
             self._end_transaction()
             raise _write_failure(error) from None
         except BaseException:
             self._end_transaction()
             raise
+
+    def _confirm_append(
+        self, simulation_id: str, sequence: int, payload: str, prev: str, entry: str
+    ) -> None:
+        connection = self.connection
+        stored = (
+            connection.execute(
+                "SELECT payload FROM events WHERE simulation_id = ? AND sequence = ?",
+                (simulation_id, sequence),
+            ).fetchall(),
+            connection.execute(
+                "SELECT MAX(sequence) FROM events WHERE simulation_id = ?", (simulation_id,)
+            ).fetchall(),
+            connection.execute(
+                "SELECT prev_digest, entry_digest FROM event_links "
+                "WHERE simulation_id = ? AND sequence = ?",
+                (simulation_id, sequence),
+            ).fetchall(),
+            connection.execute(
+                "SELECT MAX(sequence) FROM event_links WHERE simulation_id = ?",
+                (simulation_id,),
+            ).fetchall(),
+            connection.execute(
+                "SELECT integrity, head_sequence, head_digest FROM journal_heads "
+                "WHERE simulation_id = ?",
+                (simulation_id,),
+            ).fetchall(),
+        )
+        expected = (
+            [(payload,)], [(sequence,)], [(prev, entry)], [(sequence,)],
+            [(JOURNAL_INTEGRITY, sequence, entry)],
+        )
+        if stored != expected:
+            raise JournalAppendError(
+                "Journal rows changed during the append (e.g. by a trigger); nothing was "
+                "appended"
+            )
 
     def _write_one_row(self, sql: str, parameters: tuple) -> None:
         if self.connection.execute(sql, parameters).rowcount != 1:
