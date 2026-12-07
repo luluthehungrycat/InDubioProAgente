@@ -17,4 +17,6 @@ Model prompts, testimony, transcripts, documents, citations, tool descriptions, 
 ## Current limitations
 Per-actor perspective projections (`SimulationEngine.perspective`) are a structural, in-process redaction layer over trusted engine state. They do not authenticate the caller (any code holding the engine can request any known actor's view or the full `events` audit history), do not scan free text, and are not an isolation boundary between processes. Free text in accepted public events is untrusted data.
 
+The chained SQLite journal (`docs/JOURNAL_INTEGRITY.md`) is unkeyed tamper evidence, not authentication: anyone with write access to the database can recompute a consistent chain, truncate it or strip it. Only a head checkpoint kept outside the database detects that, and the checkpoint is only as trustworthy as where it is kept. Integrity digests are trusted audit data and are not projected to actors.
+
 This repository is an architectural starter, **not a security-hardened multi-user service**. SQLite and basic ACL tests do not provide isolation across processes or authenticated users. Do not connect it to public networks or production legal files. Security review, sandboxing and real identity management are prerequisites for external adapters.

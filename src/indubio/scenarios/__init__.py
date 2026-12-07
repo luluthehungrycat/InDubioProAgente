@@ -9,6 +9,7 @@ from indubio.scenarios.manifest import (
     load_manifest,
 )
 from indubio.scenarios.restore import (
+    IntegrityRestoreError,
     LegacyJournalError,
     RestoreError,
     restore_engine,
@@ -17,6 +18,7 @@ from indubio.scenarios.restore import (
 
 __all__ = [
     "SCHEMA_VERSION",
+    "IntegrityRestoreError",
     "LegacyJournalError",
     "ManifestEvidence",
     "RestoreError",

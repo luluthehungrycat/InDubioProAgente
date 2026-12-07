@@ -53,7 +53,9 @@ event = restored.propose(Proposal(actor_id="judge", action=MovePhase(destination
 store.append("demo-1", event)  # sequence continues at len(engine.events) + 1
 ```
 
-Restoration checks consistency against the scenario, ruleset version, mode and (for floor-enabled runs) the recorded floor ruleset, not authenticity: the journal is not tamper-evident. Journals without scenario provenance remain loadable with `EventStore.load` but raise `LegacyJournalError` on restore.
+Restoration checks consistency against the scenario, ruleset version, mode and (for floor-enabled runs) the recorded floor ruleset, not authenticity. Journals written with `append` are not tamper-evident; journals without scenario provenance remain loadable with `EventStore.load` but raise `LegacyJournalError` on restore.
+
+**Tamper-evident journals (opt-in):** write with `head = store.append_chained("demo-1", event)` instead of `append`. Each event is then bound into a SHA-256 hash chain tied to the journal ID and sequence; `store.load_verified("demo-1", checkpoint)` and `restore_from_store(..., checkpoint=head)` verify it read-only and fail closed (`IntegrityRestoreError`, no engine). The chain is unkeyed: it detects edits, reordering and gaps, but a recomputed replacement, a tail truncation or a stripped chain is only detected against a `checkpoint` (a returned head) you stored outside the database. Existing journals are never chained retroactively. Contract, test vectors and limits: [JOURNAL_INTEGRITY.md](docs/JOURNAL_INTEGRITY.md).
 
 ## Principles
 

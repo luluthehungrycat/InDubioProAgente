@@ -46,8 +46,18 @@ Checks, all before an engine is returned (fail closed, ``RestoreError``):
 ``build_engine``. Note that ``EventStore.load`` returns ``[]`` for an unknown simulation
 ID as well, so an empty restore cannot tell "new" from "misspelled".
 
-Not covered: tamper evidence or authenticity (a consistent, regenerable journal written
-by someone else restores like any other; the journal is trusted input), schema or
+**Chained journals** (``EventStore.append_chained``, contract
+``indubio.persistence.integrity``): ``restore_from_store`` first verifies the hash chain
+(``EventStore.load_for_restore``, one read snapshot) whenever the journal has any chain row, or whenever a
+trusted ``checkpoint`` is passed, and raises ``IntegrityRestoreError`` (no engine) for a
+missing, malformed or mismatched link, head or checkpoint. Only then do checks 1-7 run on
+the verified events. Unchained journals (legacy unstamped, and stamped provenance
+journals written with ``EventStore.append``) restore exactly as before, unverified.
+
+Not covered: authenticity (a consistent, regenerable journal written by someone else
+restores like any other; the chain is unkeyed, so only a ``checkpoint`` stored outside
+the database detects a recomputed replacement, a tail truncation or a stripped chain),
+schema or
 ruleset migrations, ``SimulationConfig`` fields other than ``jurisdiction`` and ``mode``
 (they are not recorded; ``build_engine`` defaults are used, and the current engine does
 not read them), and concurrent writers. Restoration reads only: it never writes to the
@@ -62,7 +72,8 @@ from indubio.core.engine import SimulationEngine
 from indubio.core.floor import FLOOR_SEMANTICS
 from indubio.core.models import Mode, TrialEvent
 from indubio.jurisdictions.registry import get_floor_ruleset, get_ruleset
-from indubio.persistence.sqlite import EventStore
+from indubio.persistence.integrity import JournalCheckpoint, JournalIntegrityError
+from indubio.persistence.sqlite import EventStore, VerifiedJournal
 from indubio.scenarios.manifest import ScenarioManifest, build_engine
 
 # Exactly the keys ``SimulationEngine.propose`` writes into ``TrialEvent.metadata``.
@@ -75,6 +86,11 @@ FLOOR_METADATA_KEYS = frozenset({
 
 class RestoreError(ValueError):
     """The history cannot be restored against this manifest; no engine was returned."""
+
+
+class IntegrityRestoreError(RestoreError):
+    """A chained journal (or one restored against a trusted checkpoint) failed
+    integrity verification; the cause is the ``JournalIntegrityError``."""
 
 
 class LegacyJournalError(RestoreError):
@@ -96,8 +112,8 @@ def _detached(events: Iterable[TrialEvent]) -> list[TrialEvent]:
             # The journal's own encoding: compare against what the journal would hold,
             # and never share objects with the caller.
             history.append(TrialEvent.model_validate_json(event.model_dump_json(warnings=False)))
-        except (ValueError, AttributeError) as error:
-            raise RestoreError(f"History item {index} is not a valid TrialEvent") from error
+        except (ValueError, AttributeError):
+            raise RestoreError(f"History item {index} is not a valid TrialEvent") from None
     return history
 
 
@@ -146,21 +162,23 @@ def _check_floor(history: list[TrialEvent]) -> tuple[bool, str | None]:
         floor_id = event.metadata["floor_rules"]
         if event.metadata["floor_semantics"] != FLOOR_SEMANTICS:
             raise RestoreError(
-                f"Event {event.sequence} records floor semantics "
-                f"{event.metadata['floor_semantics']!r}, not {FLOOR_SEMANTICS!r}"
+                f"Event {event.sequence} records floor semantics other than "
+                f"{FLOOR_SEMANTICS!r}"
             )
         try:
             pinned = get_floor_ruleset(floor_id).metadata
-        except ValueError as error:
-            raise RestoreError(f"Event {event.sequence}: {error}") from error
+        except ValueError:
+            raise RestoreError(
+                f"Event {event.sequence}: Unknown floor ruleset (not registered)"
+            ) from None
         for key, value in {
             "floor_rules_version": pinned.version,
             "floor_rules_validation": pinned.validation_status,
         }.items():
             if event.metadata[key] != value:
                 raise RestoreError(
-                    f"Event {event.sequence} records {key}={event.metadata[key]!r}, but the "
-                    f"registered floor ruleset has {value!r} (no migrations)"
+                    f"Event {event.sequence} records a {key} other than the registered "
+                    f"floor ruleset's {value!r} (no migrations)"
                 )
         recorded.add(floor_id)
     if len(recorded) > 1:
@@ -184,12 +202,12 @@ def _check_metadata(manifest: ScenarioManifest, history: list[TrialEvent]) -> Mo
         for key, value in expected.items():
             if event.metadata[key] != value:
                 raise RestoreError(
-                    f"Event {event.sequence} records {key}={event.metadata[key]!r}, but the "
-                    f"registered ruleset has {value!r} (no migrations)"
+                    f"Event {event.sequence} records a {key} other than the registered "
+                    f"ruleset's {value!r} (no migrations)"
                 )
         recorded = event.metadata["mode"]
         if recorded not in {member.value for member in Mode}:
-            raise RestoreError(f"Event {event.sequence} records unsupported mode {recorded!r}")
+            raise RestoreError(f"Event {event.sequence} records an unsupported mode")
         modes.add(recorded)
     if len(modes) > 1:
         raise RestoreError(
@@ -271,18 +289,36 @@ def restore_from_store(
     *,
     mode: Mode | str | None = None,
     floor_rules: str | None = None,
+    checkpoint: JournalCheckpoint | None = None,
+    exact_head: bool = False,
 ) -> SimulationEngine:
     """Read-only convenience: restore ``simulation_id`` from a SQLite ``EventStore``.
 
     Also requires each row's stored ``sequence`` key to equal its payload's sequence.
     Unparseable payloads raise ``RestoreError``. The journal is only read.
+
+    The journal is classified and read in one snapshot (``EventStore.load_for_restore``).
+    A chained journal is verified first (as in ``EventStore.load_verified``); so is any journal
+    when ``checkpoint`` (a trusted head obtained outside the database) is passed, which
+    makes an unchained or stripped journal fail with ``IntegrityRestoreError``.
+    ``exact_head`` additionally requires the journal head to equal the checkpoint.
     """
     if not isinstance(store, EventStore):
         raise TypeError("store must be an EventStore")
+    if exact_head and checkpoint is None:
+        raise ValueError("exact_head requires a checkpoint")
     try:
-        rows = store.load_keyed(simulation_id)
-    except ValidationError as error:
-        raise RestoreError("Journal payload is not a valid TrialEvent") from error
+        # One read snapshot classifies and reads the journal, so a journal chained
+        # concurrently by another connection is never replayed unverified.
+        loaded = store.load_for_restore(simulation_id, checkpoint, exact_head=exact_head)
+    except JournalIntegrityError as error:
+        raise IntegrityRestoreError(f"Journal failed integrity verification: {error}") from error
+    except ValidationError:
+        # ``from None``: the validation error would echo the rejected payload.
+        raise RestoreError("Journal payload is not a valid TrialEvent") from None
+    if isinstance(loaded, VerifiedJournal):
+        return restore_engine(manifest, loaded.events, mode=mode, floor_rules=floor_rules)
+    rows = loaded
     for key, event in rows:
         if key != event.sequence:
             raise RestoreError(
@@ -296,6 +332,7 @@ def restore_from_store(
 __all__ = [
     "EVENT_METADATA_KEYS",
     "FLOOR_METADATA_KEYS",
+    "IntegrityRestoreError",
     "LegacyJournalError",
     "RestoreError",
     "restore_engine",
