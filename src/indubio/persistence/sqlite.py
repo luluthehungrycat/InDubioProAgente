@@ -187,29 +187,31 @@ class EventStore:
                     f"{expected}"
                 )
             entry = link_digest(simulation_id, expected, prev, canonical)
-            self.connection.execute(
+            # Every write must change exactly one row: a statement SQLite skips without
+            # an error (e.g. a trigger's RAISE(IGNORE)) aborts the whole append.
+            self._write_one_row(
                 "INSERT INTO events (simulation_id, sequence, payload) VALUES (?, ?, ?)",
                 (simulation_id, expected, payload),
             )
-            self.connection.execute(
+            self._write_one_row(
                 "INSERT INTO event_links (simulation_id, sequence, prev_digest, entry_digest) "
                 "VALUES (?, ?, ?, ?)",
                 (simulation_id, expected, prev, entry),
             )
             if head is None:
-                self.connection.execute(
+                self._write_one_row(
                     "INSERT INTO journal_heads "
                     "(simulation_id, integrity, head_sequence, head_digest) VALUES (?, ?, ?, ?)",
                     (simulation_id, JOURNAL_INTEGRITY, expected, entry),
                 )
             else:
-                updated = self.connection.execute(
+                # Compare-and-set on the old head; under the write lock the head cannot
+                # move, so zero rows can only mean a skipped write.
+                self._write_one_row(
                     "UPDATE journal_heads SET head_sequence = ?, head_digest = ? "
                     "WHERE simulation_id = ? AND head_sequence = ? AND head_digest = ?",
                     (expected, entry, simulation_id, head[1], head[2]),
-                ).rowcount
-                if updated != 1:  # pragma: no cover - the write lock makes this unreachable
-                    raise JournalConflictError("Journal head moved during append")
+                )
         return JournalCheckpoint(simulation_id=simulation_id, sequence=expected, digest=entry)
 
     def is_chained(self, simulation_id: str) -> bool:
@@ -301,6 +303,10 @@ class EventStore:
         except BaseException:
             self._end_transaction()
             raise
+
+    def _write_one_row(self, sql: str, parameters: tuple) -> None:
+        if self.connection.execute(sql, parameters).rowcount != 1:
+            raise JournalAppendError("Journal write was skipped; nothing was appended")
 
     def _end_transaction(self) -> bool:
         """Roll back. If the transaction cannot be ended (e.g. ``ROLLBACK`` itself fails),

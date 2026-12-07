@@ -1063,3 +1063,26 @@ def test_malformed_checkpoint_is_an_integrity_error_without_echo(tmp_path, updat
     with pytest.raises(IntegrityRestoreError):
         restore_from_store(store, SIM, load_bundled_manifest(), checkpoint=bad)
     store.close()
+
+
+@pytest.mark.parametrize("table,operation", [
+    ("events", "INSERT"), ("event_links", "INSERT"), ("journal_heads", "INSERT"),
+    ("journal_heads", "UPDATE"),
+])
+def test_silently_skipped_write_aborts_the_append(tmp_path, table, operation):
+    path = tmp_path / "j.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, heads = chained(path, events[:1])
+    raw(store, f"CREATE TRIGGER skip BEFORE {operation} ON {table} "
+               "BEGIN SELECT RAISE(IGNORE); END")
+    before = db_state(path)
+    target = (SIM, events[1]) if operation == "UPDATE" else ("fresh", events[0])
+    with pytest.raises(JournalAppendError):
+        store.append_chained(*target)
+    if table != "journal_heads":  # appending to the existing journal skips them too
+        with pytest.raises(JournalAppendError):
+            store.append_chained(SIM, events[1])
+    assert db_state(path) == before and not store.connection.in_transaction
+    raw(store, "DROP TRIGGER skip")
+    assert store.load_verified(SIM, heads[-1], exact_head=True).head == heads[-1]
+    store.close()
