@@ -1008,3 +1008,58 @@ def test_snapshot_setup_failures_are_typed(tmp_path):
         restore_from_store(store, SIM, load_bundled_manifest())
     with pytest.raises(JournalAppendError):
         store.append_chained(SIM, events[2])
+
+
+def _deny(*actions):
+    def authorizer(action, arg1, *_):
+        denied = action == sqlite3.SQLITE_TRANSACTION and (arg1 or "").upper() in actions
+        return sqlite3.SQLITE_DENY if denied else sqlite3.SQLITE_OK
+    return authorizer
+
+
+def test_uncloseable_append_transaction_never_persists(tmp_path):
+    path = tmp_path / "j.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, heads = chained(path, events[:1])
+    before = db_state(path)
+    store.connection.set_authorizer(_deny("COMMIT", "ROLLBACK"))
+    with pytest.raises(JournalAppendError, match="nothing was appended"):
+        store.append_chained(SIM, events[1])
+    # The pending transaction could not be rolled back, so the connection was closed,
+    # which discards it; nothing can commit it later.
+    with pytest.raises(sqlite3.ProgrammingError):
+        store.connection.commit()
+    assert db_state(path) == before
+    reopened = EventStore(path)
+    assert reopened.load_verified(SIM, heads[-1], exact_head=True).head == heads[-1]
+    reopened.close()
+
+
+def test_uncloseable_read_snapshot_fails_closed(tmp_path):
+    path = tmp_path / "j.sqlite"
+    events = run_scenario_demo(Mode.STRICT).events
+    store, _ = chained(path, events[:2])
+    store.connection.set_authorizer(_deny("ROLLBACK"))
+    with pytest.raises(JournalIntegrityError, match="could not be ended"):
+        store.load_verified(SIM)
+    with pytest.raises(JournalIntegrityError):  # closed: no stale snapshot is reused
+        store.load_verified(SIM)
+    with pytest.raises(IntegrityRestoreError):
+        restore_from_store(store, SIM, load_bundled_manifest())
+
+
+@pytest.mark.parametrize("update", [
+    {"sequence": 0}, {"digest": "MARKER-DIGEST"}, {"integrity": "other/1"},
+    {"simulation_id": ""},
+])
+def test_malformed_checkpoint_is_an_integrity_error_without_echo(tmp_path, update):
+    import traceback
+
+    store, heads = chained(tmp_path / "j.sqlite", run_scenario_demo(Mode.STRICT).events)
+    bad = heads[-1].model_copy(update=update)
+    with pytest.raises(JournalIntegrityError, match="Checkpoint is malformed") as caught:
+        store.load_verified(SIM, bad)
+    assert "MARKER" not in "".join(traceback.format_exception(caught.value))
+    with pytest.raises(IntegrityRestoreError):
+        restore_from_store(store, SIM, load_bundled_manifest(), checkpoint=bad)
+    store.close()

@@ -296,17 +296,28 @@ class EventStore:
             # its lock) must not leave the writes pending for a later commit.
             self.connection.commit()
         except sqlite3.Error as error:
-            self._rollback()
+            self._end_transaction()
             raise _write_failure(error) from None
         except BaseException:
-            self._rollback()
+            self._end_transaction()
             raise
 
-    def _rollback(self) -> None:
+    def _end_transaction(self) -> bool:
+        """Roll back. If the transaction cannot be ended (e.g. ``ROLLBACK`` itself fails),
+        close the connection, which discards the uncommitted transaction, so a later
+        ``commit`` can never persist it or reuse a stale snapshot. Returns whether the
+        connection is still open and outside a transaction."""
         try:
             self.connection.rollback()
-        except sqlite3.Error:  # pragma: no cover - the original failure is reported
+            if not self.connection.in_transaction:
+                return True
+        except sqlite3.Error:
             pass
+        try:
+            self.connection.close()
+        except sqlite3.Error:  # pragma: no cover - nothing more can be done
+            pass
+        return False
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[None]:
@@ -324,10 +335,18 @@ class EventStore:
         if reuse:
             yield
             return
+        completed = False
         try:
             yield
+            completed = True
         finally:
-            self._rollback()  # read-only: nothing to keep
+            # Read-only: nothing to keep. A body failure is reported as is; a snapshot
+            # that could not be ended fails an otherwise successful read.
+            if not self._end_transaction() and completed:
+                raise JournalIntegrityError(
+                    "Journal read snapshot could not be ended; the store connection was "
+                    "closed"
+                )
 
     def _read_journal(
         self, simulation_id: str, *, unchained_rows: bool
@@ -434,7 +453,11 @@ def _checked_checkpoint(
         return None
     if type(checkpoint) is not JournalCheckpoint:
         raise TypeError("checkpoint must be a JournalCheckpoint")
-    checkpoint = JournalCheckpoint.model_validate(checkpoint.model_dump())
+    try:
+        checkpoint = JournalCheckpoint.model_validate(checkpoint.model_dump(warnings=False))
+    except (ValidationError, ValueError, TypeError):
+        # ``from None``: the validation error would echo the rejected values.
+        raise JournalIntegrityError("Checkpoint is malformed") from None
     if checkpoint.simulation_id != simulation_id:
         raise JournalIntegrityError("Checkpoint belongs to a different journal")
     return checkpoint
